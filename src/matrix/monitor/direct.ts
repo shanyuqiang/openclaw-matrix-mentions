@@ -18,9 +18,8 @@ export function createDirectRoomTracker(client: MatrixClient, opts: DirectRoomTr
   const includeMemberCountInLogs = opts.includeMemberCountInLogs === true;
   let lastDmUpdateMs = 0;
   let cachedSelfUserId: string | null = null;
-  const memberCountCache = includeMemberCountInLogs
-    ? new Map<string, { count: number; ts: number }>()
-    : undefined;
+  // Always use member count cache for reliable DM detection (multi-member rooms should not be DMs)
+  const memberCountCache = new Map<string, { count: number; ts: number }>();
 
   const ensureSelfUserId = async (): Promise<string | null> => {
     if (cachedSelfUserId) {
@@ -48,9 +47,6 @@ export function createDirectRoomTracker(client: MatrixClient, opts: DirectRoomTr
   };
 
   const resolveMemberCount = async (roomId: string): Promise<number | null> => {
-    if (!memberCountCache) {
-      return null;
-    }
     const cached = memberCountCache.get(roomId);
     const now = Date.now();
     if (cached && now - cached.ts < DM_CACHE_TTL_MS) {
@@ -87,6 +83,13 @@ export function createDirectRoomTracker(client: MatrixClient, opts: DirectRoomTr
 
       // Check m.direct account data (most authoritative)
       if (client.dms.isDm(roomId)) {
+        // Even if marked as DM in m.direct, verify it's actually a 1:1 conversation
+        // Multi-member rooms should not be treated as DMs even with DM flag
+        const memberCount = await resolveMemberCount(roomId);
+        if (memberCount && memberCount > 2) {
+          log(`matrix: room=${roomId} has m.direct flag but ${memberCount} members, treating as group`);
+          return false;
+        }
         log(`matrix: dm detected via m.direct room=${roomId}`);
         return true;
       }
@@ -96,6 +99,12 @@ export function createDirectRoomTracker(client: MatrixClient, opts: DirectRoomTr
       const directViaState =
         (await hasDirectFlag(roomId, senderId)) || (await hasDirectFlag(roomId, selfUserId ?? ""));
       if (directViaState) {
+        // Even if marked with is_direct, verify it's actually a 1:1 conversation
+        const memberCount = await resolveMemberCount(roomId);
+        if (memberCount && memberCount > 2) {
+          log(`matrix: room=${roomId} has is_direct flag but ${memberCount} members, treating as group`);
+          return false;
+        }
         log(`matrix: dm detected via member state room=${roomId}`);
         return true;
       }
